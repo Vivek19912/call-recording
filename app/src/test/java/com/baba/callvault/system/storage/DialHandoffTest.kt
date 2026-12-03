@@ -75,8 +75,8 @@ class DialHandoffTest {
     @Test
     fun `builds a wss url from an https base and encodes the device id`() {
         assertEquals(
-            "wss://whatsappmax.in/ws/dial?device_id=abc-123",
-            DialSocketProtocol.webSocketUrl("https://whatsappmax.in", "abc-123")
+            "wss://leadfix.in/ws/dial?device_id=abc-123",
+            DialSocketProtocol.webSocketUrl("https://leadfix.in", "abc-123")
         )
         assertEquals(
             "wss://host.test:8443/ws/dial?device_id=a+b",
@@ -86,9 +86,9 @@ class DialHandoffTest {
 
     @Test
     fun `refuses cleartext or unusable bases`() {
-        assertNull(DialSocketProtocol.webSocketUrl("http://whatsappmax.in", "d"))
+        assertNull(DialSocketProtocol.webSocketUrl("http://leadfix.in", "d"))
         assertNull(DialSocketProtocol.webSocketUrl(null, "d"))
-        assertNull(DialSocketProtocol.webSocketUrl("https://whatsappmax.in", " "))
+        assertNull(DialSocketProtocol.webSocketUrl("https://leadfix.in", " "))
         assertNull(DialSocketProtocol.webSocketUrl("not a url", "d"))
     }
 

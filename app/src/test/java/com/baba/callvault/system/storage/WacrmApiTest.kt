@@ -32,16 +32,16 @@ class WacrmApiTest {
 
     @Test
     fun `https urls normalize to scheme plus host`() {
-        assertEquals("https://whatsappmax.in", WacrmApi.normalizeBaseUrl("https://whatsappmax.in"))
-        assertEquals("https://whatsappmax.in", WacrmApi.normalizeBaseUrl("  https://whatsappmax.in/  "))
+        assertEquals("https://leadfix.in", WacrmApi.normalizeBaseUrl("https://leadfix.in"))
+        assertEquals("https://leadfix.in", WacrmApi.normalizeBaseUrl("  https://leadfix.in/  "))
         assertEquals("https://example.com:8443", WacrmApi.normalizeBaseUrl("https://example.com:8443/api"))
     }
 
     @Test
     fun `http and non-url input are rejected`() {
-        assertNull(WacrmApi.normalizeBaseUrl("http://whatsappmax.in"))
-        assertNull(WacrmApi.normalizeBaseUrl("HTTP://whatsappmax.in"))
-        assertNull(WacrmApi.normalizeBaseUrl("whatsappmax.in"))
+        assertNull(WacrmApi.normalizeBaseUrl("http://leadfix.in"))
+        assertNull(WacrmApi.normalizeBaseUrl("HTTP://leadfix.in"))
+        assertNull(WacrmApi.normalizeBaseUrl("leadfix.in"))
         assertNull(WacrmApi.normalizeBaseUrl(""))
         assertNull(WacrmApi.normalizeBaseUrl(null))
         assertNull(WacrmApi.normalizeBaseUrl("https://"))

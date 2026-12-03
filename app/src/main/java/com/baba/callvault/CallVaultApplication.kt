@@ -51,6 +51,18 @@ class CallVaultApplication : Application() {
         super.onCreate()
         AppLogger.init(applicationContext)
 
+        // One-time domain migration: whatsappmax.in → leadfix.in. Rewrites ONLY
+        // the stored CRM base URL when it still points at the legacy host;
+        // encrypted secrets, device ids, pairing, Room data, recordings and
+        // every other preference are untouched. Idempotent and safe on every
+        // start (getWacrmUrl() also migrates lazily for workers that read
+        // before this runs).
+        Thread {
+            runCatching {
+                AppPreferences(applicationContext).migrateLegacyCrmUrlIfNeeded()
+            }.onFailure { AppLogger.w(TAG, "CRM domain migration failed: ${it.message}") }
+        }.apply { isDaemon = true; name = "cv-crm-migrate" }.start()
+
         // One-time migration: two independent WhatsApp toggles → one
         // mutually exclusive source. Runs before any recording gate
         // can evaluate; idempotent and silent unless both legacy

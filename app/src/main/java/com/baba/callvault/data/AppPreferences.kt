@@ -87,6 +87,46 @@ class AppPreferences(context: Context) {
         const val PAIRING_REFUSALS_KEY = "pairing_refusals"
 
         /**
+         * Production CRM base URL. Single source of truth for the Leadfix backend —
+         * recording uploads (`POST /api/v1/recordings`), call events
+         * (`POST /api/v1/call-events`), auth endpoints and the
+         * click-to-dial WebSocket (`wss://<host>/ws/dial`, see
+         * `DialSocketProtocol.webSocketUrl`) all derive from
+         * `AppPreferences.getWacrmUrl()`, whose default is this value.
+         * Do not duplicate this string elsewhere; reference this constant.
+         */
+        const val CRM_PRODUCTION_BASE_URL = "https://leadfix.in"
+
+        /**
+         * Hostnames from the previous CRM domain (WhatsApp Max) that must be
+         * migrated to [CRM_PRODUCTION_BASE_URL] on existing installs. Matched
+         * case-insensitively against the stored URL's host only — custom
+         * self-hosted hosts are never touched.
+         */
+        private val LEGACY_CRM_HOSTS = setOf("whatsappmax.in")
+
+        /**
+         * True when [raw] points at the previous CRM domain and should be
+         * migrated. Pure — unit-testable without Android.
+         */
+        fun isLegacyCrmUrl(raw: String?): Boolean {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isEmpty()) return false
+            return runCatching {
+                val host = java.net.URI(trimmed).host?.lowercase().orEmpty()
+                host.isNotEmpty() && host in LEGACY_CRM_HOSTS
+            }.getOrDefault(false)
+        }
+
+        /**
+         * Returns [CRM_PRODUCTION_BASE_URL] when [raw] is a legacy CRM URL,
+         * null otherwise (already current, custom, or unparseable — leave it).
+         * Pure — unit-testable without Android.
+         */
+        fun migratedCrmUrl(raw: String?): String? =
+            if (isLegacyCrmUrl(raw)) CRM_PRODUCTION_BASE_URL else null
+
+        /**
          * Range for the randomly-chosen loopback ADB port ([getLoopbackAdbPort]). Deliberately an
          * uncommon high range: above the ephemeral/registered clutter, and NOT the well-known adb
          * 5555, the adb-server 5037, or the emulator 5554–5585 band.
@@ -141,9 +181,9 @@ class AppPreferences(context: Context) {
 
         // --- WACRM upload (Phase 1) ---
         // Off until the user opts in with a URL + API key. The default URL is the production
-        // WACRM instance; the key has no default and is stored encrypted ([WacrmSecrets]).
+        // Leadfix CRM instance; the key has no default and is stored encrypted ([WacrmSecrets]).
         const val WACRM_ENABLED = false
-        const val WACRM_URL = "https://whatsappmax.in"
+        const val WACRM_URL = CRM_PRODUCTION_BASE_URL
         
         // --- Automation ---
         // True keeps CallVault's behaviour for carrier calls exactly as it has always been: record
@@ -1336,10 +1376,42 @@ class AppPreferences(context: Context) {
     fun setWacrmEnabled(enabled: Boolean) = setBoolean(Key.WACRM_ENABLED, enabled)
 
     /**
-     * The WACRM server base URL (e.g. "https://whatsappmax.in"), without a trailing path. Plain
+     * The CRM server base URL (e.g. "https://leadfix.in"), without a trailing path. Plain
      * preference (not a secret); the API key itself lives in encrypted storage ([WacrmSecrets]).
+     *
+     * Existing installs that still store the previous domain (`https://whatsappmax.in`)
+     * are migrated lazily to [CRM_PRODUCTION_BASE_URL] on read, so uploads,
+     * call events and the dial WebSocket keep working after the domain move
+     * without re-pairing. Custom (non-legacy) hosts are never rewritten.
      */
-    fun getWacrmUrl(): String = getString(Key.WACRM_URL, DefaultsValue.WACRM_URL) ?: DefaultsValue.WACRM_URL
+    fun getWacrmUrl(): String {
+        val stored = getString(Key.WACRM_URL, DefaultsValue.WACRM_URL) ?: DefaultsValue.WACRM_URL
+        val migrated = migratedCrmUrl(stored)
+        if (migrated != null && migrated != stored) {
+            runCatching { setString(Key.WACRM_URL, migrated) }
+            return migrated
+        }
+        return stored
+    }
+
+    /**
+     * One-shot migration of a stored legacy CRM hostname to the production
+     * Leadfix URL. Returns true when a rewrite happened. Safe to call on
+     * every start: non-legacy and already-migrated values are no-ops.
+     * Never touches encrypted secrets, device ids, pairing state, Room
+     * data, recordings, or any other preference.
+     */
+    fun migrateLegacyCrmUrlIfNeeded(): Boolean {
+        val stored = runCatching {
+            prefs.getString(Key.WACRM_URL.id, DefaultsValue.WACRM_URL)
+        }.getOrNull() ?: DefaultsValue.WACRM_URL
+        val migrated = migratedCrmUrl(stored) ?: return false
+        if (migrated == stored) return false
+        return runCatching {
+            prefs.edit { putString(Key.WACRM_URL.id, migrated) }
+            true
+        }.getOrDefault(false)
+    }
 
     /** Sets the WACRM server base URL. */
     fun setWacrmUrl(url: String) = setString(Key.WACRM_URL, url)

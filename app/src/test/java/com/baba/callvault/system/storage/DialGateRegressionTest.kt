@@ -51,7 +51,7 @@ class DialGateRegressionTest {
         every { store.edit() } returns editor
         // Old saved value: the upload toggle was OFF (or never flipped on).
         every { store.getBoolean("wacrm_enabled", any()) } returns false
-        every { store.getString("wacrm_url", any()) } returns "https://whatsappmax.in"
+        every { store.getString("wacrm_url", any()) } returns "https://leadfix.in"
         session = WacrmSession.Session(
             accessToken = "access",
             refreshToken = "refresh",
