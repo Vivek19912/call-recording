@@ -3,6 +3,16 @@
 All notable changes to CallVault are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project uses semantic-ish versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- **Click-to-dial opens Indian numbers in valid international form.** A dial request carrying
+  digits-only `919876543210` (country code without `+`, as stored by the CRM) now opens the Android
+  dialer prefilled with `+919876543210` instead of the invalid `919876543210`. Numbers already
+  carrying `+` are preserved; trunk-form `09876543210` normalizes to `+919876543210`; 10-digit,
+  foreign and ambiguous numbers are never rewritten. Still `ACTION_DIAL` only — no call is placed.
+
 ## [2.4.5] — 2026-09-30
 
 2.4.4 was published briefly and pulled the same day after the cut-off bug below was found; 2.4.5 is 2.4.4
