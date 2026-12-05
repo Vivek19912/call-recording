@@ -75,7 +75,7 @@ class WacrmApiTest {
     fun `multipart body carries fields plus the audio bytes verbatim`() {
         val audio = byteArrayOf(0x4F, 0x67, 0x67, 0x53, 0x00, 0x01, 0x02, 0x03)
         val out = ByteArrayOutputStream()
-        WacrmApi.writeMultipartBody(
+        val written = WacrmApi.writeMultipartBody(
             output = out,
             boundary = "testboundary",
             fields = mapOf("recorded_at" to "2026-01-01T00:00:00Z", "duration_seconds" to "187", "file_name" to "call.ogg"),
@@ -83,6 +83,7 @@ class WacrmApiTest {
             fileMime = "audio/ogg",
             audio = ByteArrayInputStream(audio),
         )
+        assertEquals(audio.size.toLong(), written)
         val body = out.toByteArray()
         val text = String(body, StandardCharsets.UTF_8)
         assertTrue(text.contains("name=\"recorded_at\""))
@@ -93,6 +94,73 @@ class WacrmApiTest {
         assertTrue(text.endsWith("--testboundary--\r\n"))
         // The audio bytes survive the trip byte-for-byte.
         assertTrue(body.toList().windowed(audio.size, 1).any { it == audio.toList() })
+    }
+
+    // -------- Multipart hardening: framing safety + byte accounting --------
+
+    @Test
+    fun `multipart filenames with quotes or line breaks are sanitized`() {
+        assertEquals("call.ogg", WacrmApi.sanitizeMultipartFilename("call.ogg"))
+        assertEquals("a_b.ogg", WacrmApi.sanitizeMultipartFilename("a\"b.ogg"))
+        assertEquals("a_b_c.ogg", WacrmApi.sanitizeMultipartFilename("a\rb\nc.ogg"))
+        assertEquals("recording.ogg", WacrmApi.sanitizeMultipartFilename(""))
+        assertEquals("recording.ogg", WacrmApi.sanitizeMultipartFilename(null))
+        // Spaces, plus signs and dots are framing-safe and preserved verbatim.
+        assertEquals(
+            "20261205_143832.123+0530_out_Mum.ogg",
+            WacrmApi.sanitizeMultipartFilename("20261205_143832.123+0530_out_Mum.ogg")
+        )
+    }
+
+    @Test
+    fun `multipart header carries the sanitized filename`() {
+        val out = ByteArrayOutputStream()
+        WacrmApi.writeMultipartBody(
+            output = out,
+            boundary = "testboundary",
+            fields = emptyMap(),
+            fileName = "20261205_143832.123+0530_out_A\"B.ogg",
+            fileMime = "audio/ogg",
+            audio = ByteArrayInputStream(byteArrayOf(1, 2, 3)),
+        )
+        val text = out.toString(StandardCharsets.UTF_8.name())
+        assertTrue(text.contains("filename=\"20261205_143832.123+0530_out_A_B.ogg\""))
+        assertFalse(text.contains("A\"B"))
+    }
+
+    @Test
+    fun `multipart writer reports exact audio byte counts across chunk boundaries`() {
+        // 32 KiB chunk buffer: a multi-chunk body proves the streaming loop, not just one read.
+        val audio = ByteArray(40 * 1024) { (it % 251).toByte() }
+        val out = ByteArrayOutputStream()
+        val written = WacrmApi.writeMultipartBody(
+            output = out,
+            boundary = "bigboundary",
+            fields = mapOf("file_name" to "big.ogg"),
+            fileName = "big.ogg",
+            fileMime = "audio/ogg",
+            audio = ByteArrayInputStream(audio),
+        )
+        assertEquals(audio.size.toLong(), written)
+        val body = out.toByteArray()
+        assertTrue(java.util.Collections.indexOfSubList(body.toList(), audio.toList()) >= 0)
+        assertTrue(String(body, StandardCharsets.UTF_8).endsWith("--bigboundary--\r\n"))
+    }
+
+    @Test
+    fun `multipart writer reports zero bytes for an empty stream`() {
+        val out = ByteArrayOutputStream()
+        val written = WacrmApi.writeMultipartBody(
+            output = out,
+            boundary = "emptyboundary",
+            fields = emptyMap(),
+            fileName = "empty.ogg",
+            fileMime = "audio/ogg",
+            audio = ByteArrayInputStream(ByteArray(0)),
+        )
+        assertEquals(0L, written)
+        // The framing itself is still well-formed: an empty file part parses.
+        assertTrue(out.toString(StandardCharsets.UTF_8.name()).contains("filename=\"empty.ogg\""))
     }
 
     // -------- End-to-end against loopback: headers, status mapping --------

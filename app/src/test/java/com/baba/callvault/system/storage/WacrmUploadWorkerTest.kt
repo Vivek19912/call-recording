@@ -154,6 +154,41 @@ class WacrmUploadWorkerTest {
     }
 
     @Test
+    fun `malformed multipart 400 is transport shaped and retries`() {
+        // The exact production body that lost the 41:34 recording: unparseable framing.
+        assertTrue(
+            WacrmUploadWorker.isMalformedMultipart400(
+                400,
+                """{"error":{"code":"bad_request","message":"Request body must be multipart/form-data"}}"""
+            )
+        )
+    }
+
+    @Test
+    fun `validation 400s stay terminal and never match the transport shape`() {
+        val validationBodies = listOf(
+            """{"error":{"code":"bad_request","message":"Empty audio file."}}""",
+            """{"error":{"code":"bad_request","message":"'duration_seconds' must be a non-negative integer."}}""",
+            """{"error":{"code":"bad_request","message":"Audio file is too large (10 MB). Maximum is 100 MB."}}""",
+            """{"error":{"code":"bad_request","message":"'contact_id' does not belong to this account"}}""",
+        )
+        for (body in validationBodies) {
+            assertFalse("should stay terminal: $body", WacrmUploadWorker.isMalformedMultipart400(400, body))
+        }
+        // Wrong status, or no body at all, is never the transport shape either.
+        assertFalse(WacrmUploadWorker.isMalformedMultipart400(201, """{"data":{}}"""))
+        assertFalse(WacrmUploadWorker.isMalformedMultipart400(500, "Request body must be multipart/form-data"))
+        assertFalse(WacrmUploadWorker.isMalformedMultipart400(400, null))
+        assertFalse(WacrmUploadWorker.isMalformedMultipart400(400, ""))
+    }
+
+    @Test
+    fun `short log handle keeps the timestamp prefix only`() {
+        assertEquals("20261205", WacrmUploadWorker.shortName("20261205_143832.123+0530_out_Mum.ogg"))
+        assertEquals("abc", WacrmUploadWorker.shortName("abc"))
+    }
+
+    @Test
     fun `recording post statuses bucket with 503 as transient retry`() {
         assertEquals(
             WacrmUploadWorker.PostDisposition.SUCCESS,

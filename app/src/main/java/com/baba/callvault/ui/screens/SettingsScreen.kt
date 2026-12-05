@@ -512,6 +512,33 @@ private fun WacrmSubSection(preferences: AppPreferences, updateTrigger: Int) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            Spacer(Modifier.height(8.dp))
+            // Manual recovery for uploads the worker already gave up on (HTTP 4xx terminal,
+            // exhausted retries, or a body that never parsed server-side): re-enqueues every
+            // FAILED row through the normal upload path. Never automatic — a recording the
+            // server deliberately rejected must not retry behind the user's back. The count
+            // feedback reuses the one-shot notice below.
+            var retrying by remember { mutableStateOf(false) }
+            TextButton(
+                onClick = {
+                    retrying = true
+                    notice = null
+                    scope.launch(Dispatchers.IO) {
+                        val queued = runCatching {
+                            com.baba.callvault.system.storage.WacrmUploads.retryFailed(context)
+                        }.getOrDefault(0)
+                        withContext(Dispatchers.Main) {
+                            retrying = false
+                            notice = if (queued > 0) {
+                                context.getString(R.string.settings_wacrm_retry_queued, queued)
+                            } else {
+                                context.getString(R.string.settings_wacrm_retry_none)
+                            }
+                        }
+                    }
+                },
+                enabled = !connecting && !retrying
+            ) { Text(stringResource(R.string.settings_wacrm_retry_uploads)) }
         } else {
             OutlinedTextField(
                 value = email,

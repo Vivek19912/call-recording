@@ -7,6 +7,18 @@ All notable changes to CallVault are documented here. The format is based on
 
 ### Fixed
 
+- **Failed recording uploads can be retried from Settings.** An upload the worker gave up on
+  (including a request the server could not parse as multipart, which previously vanished
+  silently) no longer strands the recording: Login → “Retry failed uploads” re-enqueues every
+  failed row through the normal upload path. A transport-shaped HTTP 400 now retries within
+  the existing budget instead of failing permanently; field-validation 400s stay terminal.
+  Multipart filenames are sanitized for header framing, and zero-byte sends are retried
+  rather than reported as server rejections.
+
+## [2.5.1] — 2026-12-05
+
+### Fixed
+
 - **Click-to-dial opens Indian numbers in valid international form.** A dial request carrying
   digits-only `919876543210` (country code without `+`, as stored by the CRM) now opens the Android
   dialer prefilled with `+919876543210` instead of the invalid `919876543210`. Numbers already

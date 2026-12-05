@@ -891,6 +891,9 @@
     <string name="settings_wacrm_bad_credentials">Invalid email or password.</string>
     <string name="settings_wacrm_no_permission">Your WhatsApp Max account does not have permission to upload recordings.</string>
     <string name="settings_wacrm_unreachable">Unable to connect to your account.</string>
+    <string name="settings_wacrm_retry_uploads" translatable="false">Retry failed uploads</string>
+    <string name="settings_wacrm_retry_queued" translatable="false">Queued %1$d failed upload(s) for retry.</string>
+    <string name="settings_wacrm_retry_none" translatable="false">No failed uploads found.</string>
     <string name="wacrm_reconnect_required">WhatsApp Max needs to be reconnected — uploads are paused until you sign in again.</string>
     <!-- Click-to-dial auto-open (English only for now; translators: please localize). -->
     <string name="settings_wacrm_auto_open_label" translatable="false">Open the dialer automatically</string>

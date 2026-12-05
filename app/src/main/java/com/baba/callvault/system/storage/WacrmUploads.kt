@@ -20,8 +20,11 @@ import androidx.work.WorkManager
 import com.baba.callvault.data.AppPreferences
 import com.baba.callvault.data.WacrmSession
 import com.baba.callvault.data.recordings.CallType
+import com.baba.callvault.data.recordings.ImportedRecording
 import com.baba.callvault.data.recordings.RecordingCatalog
+import com.baba.callvault.data.recordings.RecordingDirection
 import com.baba.callvault.data.recordings.RecordingsRepository
+import com.baba.callvault.data.recordings.db.RecordingEntry
 import com.baba.callvault.data.recordings.db.WacrmUploadState
 import com.baba.callvault.utils.AppLogger
 import kotlinx.coroutines.CoroutineScope
@@ -95,6 +98,138 @@ object WacrmUploads {
                 .onFailure { AppLogger.w(TAG, "Could not queue a WACRM upload for '$displayName': ${it.message}") }
         }
     }
+
+    /**
+     * Manual retry for recordings the worker already gave up on ([WacrmUploadState.FAILED]).
+     * Re-derives the upload from the catalog row + filename and enqueues one worker per row
+     * through the same [enqueueResolved] path as finalization (same gates, same unique work,
+     * same retry budget). Called from Settings ("Retry failed uploads"); never automatic, so a
+     * recording the server deliberately rejected is not retried behind the user's back.
+     *
+     * What cannot be recovered: the CallLog number and direction the finalize path attached.
+     * Direction is re-derived from the filename's in/out marker (VoIP names carry none, so
+     * those upload direction-less like Phase 1); the phone number is re-attached only when the
+     * filename token is digits-only (a contact label is matching evidence for nobody). Call
+     * type comes from the row the finalize path stored. Anything unrecoverable is omitted
+     * rather than invented — such a recording uploads unlinked instead of not at all.
+     *
+     * @return how many uploads were queued. Never throws (a row that cannot be rebuilt is
+     *   skipped with a log line, never aborting the rest).
+     */
+    suspend fun retryFailed(context: Context): Int {
+        val app = context.applicationContext
+        val prefs = AppPreferences(app)
+        if (WacrmApi.normalizeBaseUrl(prefs.getWacrmUrl()) == null) {
+            AppLogger.w(TAG, "WACRM retry skipped: server URL is missing or not HTTPS")
+            return 0
+        }
+        if (!WacrmSession.isConnected(app)) {
+            AppLogger.i(TAG, "WACRM retry skipped: WhatsApp Max is not connected")
+            return 0
+        }
+        val rows = RecordingCatalog.all(app).filter {
+            it.wacrmUploadState == WacrmUploadState.FAILED &&
+                it.localUri != null &&
+                !ImportedRecording.isImported(it.displayName)
+        }
+        var queued = 0
+        for (row in rows) {
+            val uri = runCatching { Uri.parse(row.localUri) }.getOrNull()
+            if (uri == null) {
+                AppLogger.w(TAG, "WACRM retry skipped for '${shortName(row.displayName)}': no uploadable copy")
+                continue
+            }
+            val rebuilt = rebuildRetry(row.displayName, row)
+            if (rebuilt == null) {
+                AppLogger.w(TAG, "WACRM retry skipped for '${shortName(row.displayName)}': no uploadable copy")
+                continue
+            }
+            val ok = runCatching {
+                enqueueResolved(
+                    app,
+                    uri,
+                    row.displayName,
+                    rebuilt.mime,
+                    rebuilt.sizeBytes,
+                    rebuilt.lastModified,
+                    phoneNumber = rebuilt.phoneNumber,
+                    direction = rebuilt.direction,
+                    callType = rebuilt.callType,
+                )
+            }.isSuccess
+            if (ok) {
+                queued += 1
+                AppLogger.i(TAG, "Queued a WACRM retry for '${shortName(row.displayName)}'")
+            }
+        }
+        return queued
+    }
+
+    /** Everything [enqueueResolved] needs, re-derived from a catalog row for a manual retry. */
+    internal data class RetryParams(
+        val mime: String,
+        val sizeBytes: Long,
+        val lastModified: Long,
+        val phoneNumber: String?,
+        val direction: String?,
+        val callType: CallType?,
+    )
+
+    internal fun rebuildRetry(
+        displayName: String,
+        row: RecordingEntry,
+    ): RetryParams? {
+        val mime = WacrmApi.mimeForUpload(displayName, null) ?: return null
+        val parsed = RecordingsRepository.parseName(displayName)
+        val callType = row.wacrmCallType?.let { wire ->
+            CallType.entries.firstOrNull { it.wireValue == wire }
+        }
+        // Carrier names carry direction; VoIP names (and anything unparseable) upload without.
+        val direction = when {
+            parsed.voipApp != null || parsed.isImported -> null
+            else -> retryDirection(parsed.direction)
+        }
+        return RetryParams(
+            mime = mime,
+            sizeBytes = row.localSizeBytes ?: -1L,
+            lastModified = parsed.startedAtMillis ?: row.lastModified,
+            // The finalize-time number is gone with the original worker input; re-attach it only
+            // when the filename token is digits-only. A contact label must never travel as a
+            // phone number: the server would match it against nothing and the row would still
+            // upload, but as silently wrong evidence.
+            phoneNumber = phoneEvidenceOrNull(parsed.number),
+            direction = direction,
+            callType = callType,
+        )
+    }
+
+    /**
+     * Server wire direction for a parsed filename direction. VoIP has no direction by
+     * construction (see the callers, which null it out before reaching here). Pure.
+     */
+    internal fun retryDirection(direction: RecordingDirection?): String? = when (direction) {
+        RecordingDirection.INCOMING -> WacrmUploadWorker.DIRECTION_IN
+        RecordingDirection.OUTGOING -> WacrmUploadWorker.DIRECTION_OUT
+        else -> null
+    }
+
+    /**
+     * A filename token usable as upload phone evidence: digits (plus separators and an
+     * optional leading `+`) with 7–15 digits and no letters. Anything else — contact names,
+     * labels, junk — is not a phone number and is omitted rather than sent. Pure.
+     */
+    internal fun phoneEvidenceOrNull(token: String?): String? {
+        val raw = token?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        if (raw.any { it.isLetter() }) return null
+        if (raw.length > 64) return null
+        val digits = raw.filter { it.isDigit() }
+        if (digits.length < 7 || digits.length > 15) return null
+        return raw
+    }
+
+    /** Log-safe recording handle: filename timestamp prefix only, never the contact suffix. */
+    internal fun shortName(displayName: String): String = displayName.take(8)
 
     private suspend fun enqueueResolved(
         context: Context,

@@ -151,12 +151,36 @@ class WacrmUploadWorker(ctx: Context, params: WorkerParameters) : CoroutineWorke
                 AppLogger.w(TAG, "WACRM upload of '$name' errored (${e.message}); retrying while the budget lasts")
                 return@postOnce null
             } ?: return null
-            return try {
-                audio.use { WacrmApi.postRecording(baseUrl, token, audio, name, uploadMime, fields, deviceId = DialDeviceId.get(applicationContext)) }
+            var bytesWritten = -1L
+            val result = try {
+                audio.use {
+                    WacrmApi.postRecording(
+                        baseUrl,
+                        token,
+                        audio,
+                        name,
+                        uploadMime,
+                        fields,
+                        deviceId = DialDeviceId.get(applicationContext),
+                        onBytesWritten = { bytesWritten = it },
+                    )
+                }
             } catch (e: Exception) {
                 AppLogger.w(TAG, "WACRM upload of '$name' errored (${e.message}); retrying while the budget lasts")
                 null
             }
+            // The body left the phone with no audio bytes in it: the server can only answer 400
+            // ("Empty audio file") or fail parsing — yet the source was verified readable just
+            // above, so the send itself is suspect. Retry the send; never terminal on zero bytes.
+            if (result != null && bytesWritten == 0L && sizeBytes > 0L) {
+                AppLogger.w(
+                    TAG,
+                    "WACRM upload of '${shortName(name)}' streamed 0 of $sizeBytes bytes " +
+                        "as $uploadMime; retrying while the budget lasts"
+                )
+                return@postOnce null
+            }
+            return@postOnce result
         }
 
         val audioReadable = try {
@@ -169,6 +193,21 @@ class WacrmUploadWorker(ctx: Context, params: WorkerParameters) : CoroutineWorke
             return terminal(name, "the recording could not be opened for upload")
         }
         var status = postOnce(accessToken) ?: return retryOrGiveUp(name)
+        if (isMalformedMultipart400(status.statusCode, status.bodyExcerpt)) {
+            // The request the phone built could not be parsed server-side (observed in production
+            // as HTTP 400 `Request body must be multipart/form-data` with no row created). That is
+            // a transport/framing failure, not a validation verdict on the recording — validation
+            // 400s carry field-specific messages and stay terminal below. Retry bounded, and say
+            // exactly what went out: status, server code/message excerpt, size, MIME, and the
+            // request path carries no PII (id prefix and counts only, never names or numbers).
+            AppLogger.w(
+                TAG,
+                "WACRM upload of '${shortName(name)}' rejected as unparseable multipart " +
+                    "(HTTP ${status.statusCode} ${status.bodyExcerpt.take(160)}; " +
+                    "$sizeBytes bytes as $uploadMime); retrying while the budget lasts"
+            )
+            return retryOrGiveUp(name)
+        }
         if (status.statusCode == 401) {
             // Possibly a token that died mid-flight: exactly one refresh + one repost. A second
             // 401 (or a failed refresh) is terminal — looping cannot mint a login.
@@ -294,6 +333,19 @@ class WacrmUploadWorker(ctx: Context, params: WorkerParameters) : CoroutineWorke
         /** Direction values the server accepts. Anything else is dropped, never sent. */
         const val DIRECTION_IN = "in"
         const val DIRECTION_OUT = "out"
+
+        /** Log-safe recording handle: filename timestamp prefix only, never the contact suffix. */
+        internal fun shortName(displayName: String): String = displayName.take(8)
+
+        /**
+         * True when an HTTP 400 is the server saying the multipart body was unparseable
+         * (`Request body must be multipart/form-data`) rather than judging the recording.
+         * Field-validation 400s carry field-specific messages (`'duration_seconds' must be …`,
+         * `Empty audio file.`, …) and stay terminal — only the transport-shaped one retries,
+         * bounded by the same retry budget as network errors. Pure — unit tested.
+         */
+        fun isMalformedMultipart400(statusCode: Int, bodyExcerpt: String?): Boolean =
+            statusCode == 400 && (bodyExcerpt ?: "").contains("multipart/form-data")
 
         /**
          * Buckets a recording POST status for the final `when` in

@@ -39,7 +39,6 @@ object WacrmApi {
 
     /** WACRM's upload ceiling. `<=` uploads, `>` is refused locally as terminally oversized. */
     const val MAX_BYTES: Long = 100L * 1024L * 1024L
-
     /** MIME types the WACRM Phase 1 endpoint accepts. CallVault only ever produces two of them. */
     private val WACRM_ACCEPTED_MIME_TYPES = setOf(
         "audio/ogg", "audio/opus", "audio/mpeg", "audio/mp3", "audio/mp4", "audio/aac",
@@ -50,6 +49,23 @@ object WacrmApi {
     private const val READ_TIMEOUT_MS = 120_000
     private const val COPY_BUFFER_BYTES = 32 * 1024
     private const val CRLF = "\r\n"
+
+    /**
+     * Makes a filename safe for a multipart `Content-Disposition` header.
+     *
+     * The header value is quoted, but a `"` (or CR/LF) inside the name
+     * still breaks the framing and makes the whole body unparseable —
+     * the server then answers 400 and the upload is lost. Such names
+     * arise from contact labels embedded in recording filenames. Only
+     * the framing-dangerous characters are replaced (with `_`);
+     * everything else — spaces, `+`, Unicode — passes through
+     * unchanged so the stored name stays recognizable. Never blank:
+     * falls back to `recording.ogg`. Pure — unit tested.
+     */
+    fun sanitizeMultipartFilename(raw: String?): String {
+        val cleaned = raw.orEmpty().replace('"', '_').replace('\r', '_').replace('\n', '_').trim()
+        return cleaned.ifBlank { "recording.ogg" }
+    }
 
     /**
      * Normalizes a user-entered server base URL, or null when it must not be used.
@@ -198,7 +214,12 @@ object WacrmApi {
      *   header and nowhere else; it is never logged here, and [UploadResult.bodyExcerpt]
      *   is capped so a misbehaving server cannot make us persist anything large.
      * @param audio the recording bytes, streamed — never fully buffered by this function.
+     * @param fileName the recording's display name, used as the file part's filename (sanitized
+     *   for header framing) and echoed in the `file_name` text field.
      * @param fields text parts (`recorded_at`, `duration_seconds`, `file_name` as applicable).
+     * @param onBytesWritten receives the exact number of audio bytes streamed into the body, or
+     *   is never invoked when the body could not be written at all. Lets the caller distinguish
+     *   "nothing was sent" (transient — worth a retry) from a server rejection of sent bytes.
      */
     fun postRecording(
         baseUrl: String,
@@ -209,6 +230,7 @@ object WacrmApi {
         fields: Map<String, String>,
         /** Stable per-install id for server-driven sign-out; header only, never logged. */
         deviceId: String? = null,
+        onBytesWritten: ((Long) -> Unit)? = null,
         openConnection: (String) -> HttpURLConnection = { url ->
             @Suppress("UsePropertyAccessSyntax")
             (URI(url).toURL().openConnection() as HttpURLConnection)
@@ -229,7 +251,8 @@ object WacrmApi {
         connection.setChunkedStreamingMode(COPY_BUFFER_BYTES)
         connection.connect()
         connection.outputStream.use { out ->
-            writeMultipartBody(out, boundary, fields, fileName, fileMime, audio)
+            val written = writeMultipartBody(out, boundary, fields, fileName, fileMime, audio)
+            onBytesWritten?.invoke(written)
         }
         val status = connection.responseCode
         val excerpt = runCatching {
@@ -244,6 +267,12 @@ object WacrmApi {
      * Writes one `multipart/form-data` body: text [fields] first, then the `audio` file part with
      * [audio] streamed in [COPY_BUFFER_BYTES] chunks. Pure I/O on the given streams — unit tested
      * with in-memory streams, no socket required.
+     *
+     * The file part's filename is header-sanitized (see [sanitizeMultipartFilename]): a raw
+     * contact label containing `"`/CR/LF would otherwise break the Content-Disposition framing
+     * and the whole body would be unparseable server-side (HTTP 400 with no row created).
+     *
+     * @return the exact number of audio bytes streamed into the body.
      */
     fun writeMultipartBody(
         output: OutputStream,
@@ -252,7 +281,7 @@ object WacrmApi {
         fileName: String,
         fileMime: String,
         audio: InputStream,
-    ) {
+    ): Long {
         val writer = output.bufferedWriter(Charsets.UTF_8)
         for ((key, value) in fields) {
             writer.write("--$boundary$CRLF")
@@ -261,17 +290,20 @@ object WacrmApi {
             writer.write(CRLF)
         }
         writer.write("--$boundary$CRLF")
-        writer.write("Content-Disposition: form-data; name=\"audio\"; filename=\"$fileName\"$CRLF")
+        writer.write("Content-Disposition: form-data; name=\"audio\"; filename=\"${sanitizeMultipartFilename(fileName)}\"$CRLF")
         writer.write("Content-Type: $fileMime$CRLF$CRLF")
         writer.flush()
+        var written = 0L
         val buffer = ByteArray(COPY_BUFFER_BYTES)
         while (true) {
             val read = audio.read(buffer)
             if (read < 0) break
             output.write(buffer, 0, read)
+            written += read
         }
         output.flush()
         writer.write("$CRLF--$boundary--$CRLF")
         writer.flush()
+        return written
     }
 }
