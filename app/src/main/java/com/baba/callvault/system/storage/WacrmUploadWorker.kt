@@ -163,6 +163,9 @@ class WacrmUploadWorker(ctx: Context, params: WorkerParameters) : CoroutineWorke
                         fields,
                         deviceId = DialDeviceId.get(applicationContext),
                         onBytesWritten = { bytesWritten = it },
+                        // The size was re-verified just above: declare the exact length instead
+                        // of chunking, so no intermediary re-frames the body.
+                        fixedFileSize = sizeBytes,
                     )
                 }
             } catch (e: Exception) {

@@ -163,6 +163,73 @@ class WacrmApiTest {
         assertTrue(out.toString(StandardCharsets.UTF_8.name()).contains("filename=\"empty.ogg\""))
     }
 
+    // -------- Fixed-length streaming: identical bytes, declared length --------
+
+    @Test
+    fun `header and trailer builders produce the exact framing bytes`() {
+        val header = WacrmApi.multipartHeaderBytes(
+            boundary = "b",
+            fields = mapOf("file_name" to "a.ogg"),
+            fileName = "a\"b.ogg",
+            fileMime = "audio/ogg",
+        )
+        val text = String(header, StandardCharsets.UTF_8)
+        assertTrue(text.startsWith("--b\r\n"))
+        assertTrue(text.contains("name=\"file_name\"\r\n\r\na.ogg\r\n"))
+        assertTrue(text.contains("filename=\"a_b.ogg\""))
+        assertTrue(text.endsWith("Content-Type: audio/ogg\r\n\r\n"))
+        assertEquals("\r\n--b--\r\n", String(WacrmApi.multipartTrailerBytes("b"), StandardCharsets.UTF_8))
+    }
+
+    @Test
+    fun `fixed-length upload declares the exact entity length`() {
+        val seen = mutableMapOf<String, String?>()
+        val server = serve(201, """{"data":{"id":"abc"}}""", seen)
+        try {
+            val audio = ByteArray(100_000) { (it % 251).toByte() }
+            val result = WacrmApi.postRecording(
+                baseUrl = "http://127.0.0.1:${server.address.port}",
+                bearerCredential = "wacrm_live_test",
+                audio = ByteArrayInputStream(audio),
+                fileName = "big.ogg",
+                fileMime = "audio/ogg",
+                fields = mapOf("file_name" to "big.ogg"),
+                fixedFileSize = audio.size.toLong(),
+            )
+            assertEquals(201, result.statusCode)
+            // Declared length, not chunked: identical body bytes, no re-framing in the path.
+            assertEquals("multipart/form-data", (seen["contentType"] ?: "").substringBefore(';').trim())
+            val declared = seen["contentLength"]?.toLongOrNull()
+            val received = seen["bodyBytes"]?.toLongOrNull()
+            assertEquals(received, declared)
+            assertTrue((seen["body"] ?: "").contains("name=\"audio\"; filename=\"big.ogg\""))
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `unknown size falls back to chunked streaming`() {
+        val seen = mutableMapOf<String, String?>()
+        val server = serve(201, """{"data":{"id":"abc"}}""", seen)
+        try {
+            val result = WacrmApi.postRecording(
+                baseUrl = "http://127.0.0.1:${server.address.port}",
+                bearerCredential = "wacrm_live_test",
+                audio = ByteArrayInputStream(byteArrayOf(1, 2, 3)),
+                fileName = "call.ogg",
+                fileMime = "audio/ogg",
+                fields = emptyMap(),
+                fixedFileSize = null,
+            )
+            assertEquals(201, result.statusCode)
+            assertEquals("chunked", seen["transferEncoding"]?.lowercase())
+            assertNull(seen["contentLength"])
+        } finally {
+            server.stop(0)
+        }
+    }
+
     // -------- End-to-end against loopback: headers, status mapping --------
 
     private fun serve(status: Int, body: String, seen: MutableMap<String, String?>): HttpServer {
@@ -170,7 +237,11 @@ class WacrmApiTest {
         server.createContext("/api/v1/recordings") { exchange ->
             seen["authorization"] = exchange.requestHeaders.getFirst("Authorization")
             seen["contentType"] = exchange.requestHeaders.getFirst("Content-Type")
-            seen["body"] = exchange.requestBody.use { it.readBytes().toString(Charsets.UTF_8) }
+            seen["contentLength"] = exchange.requestHeaders.getFirst("Content-Length")
+            seen["transferEncoding"] = exchange.requestHeaders.getFirst("Transfer-Encoding")
+            val raw = exchange.requestBody.use { it.readBytes() }
+            seen["bodyBytes"] = raw.size.toString()
+            seen["body"] = raw.toString(Charsets.UTF_8)
             val bytes = body.toByteArray(Charsets.UTF_8)
             exchange.sendResponseHeaders(status, bytes.size.toLong())
             exchange.responseBody.use { it.write(bytes) }

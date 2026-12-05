@@ -68,6 +68,32 @@ object WacrmApi {
     }
 
     /**
+     * Exact bytes of the multipart preamble (text fields + audio part headers) for [boundary].
+     * Deterministic for a given input, which lets the caller declare an exact Content-Length
+     * instead of chunked framing. Pure — unit tested.
+     */
+    internal fun multipartHeaderBytes(
+        boundary: String,
+        fields: Map<String, String>,
+        fileName: String,
+        fileMime: String,
+    ): ByteArray = buildString {
+        for ((key, value) in fields) {
+            append("--$boundary$CRLF")
+            append("Content-Disposition: form-data; name=\"$key\"$CRLF$CRLF")
+            append(value)
+            append(CRLF)
+        }
+        append("--$boundary$CRLF")
+        append("Content-Disposition: form-data; name=\"audio\"; filename=\"${sanitizeMultipartFilename(fileName)}\"$CRLF")
+        append("Content-Type: $fileMime$CRLF$CRLF")
+    }.toByteArray(Charsets.UTF_8)
+
+    /** Exact bytes of the multipart epilogue for [boundary]. Pure — unit tested. */
+    internal fun multipartTrailerBytes(boundary: String): ByteArray =
+        "$CRLF--$boundary--$CRLF".toByteArray(Charsets.UTF_8)
+
+    /**
      * Normalizes a user-entered server base URL, or null when it must not be used.
      *
      * Accepts only `https://` with a non-empty host; trims whitespace and trailing slashes. Returns
@@ -220,6 +246,11 @@ object WacrmApi {
      * @param onBytesWritten receives the exact number of audio bytes streamed into the body, or
      *   is never invoked when the body could not be written at all. Lets the caller distinguish
      *   "nothing was sent" (transient — worth a retry) from a server rejection of sent bytes.
+     * @param fixedFileSize exact audio byte count when already known. Sends with a declared
+     *   Content-Length instead of chunked framing: identical bytes, but no chunked encoder,
+     *   decoder, or intermediary re-framing in the path. Falls back to chunked streaming when
+     *   null (size unknown). A mismatch between this and the bytes actually read fails the
+     *   request as a transient error, never as silent corruption.
      */
     fun postRecording(
         baseUrl: String,
@@ -231,6 +262,7 @@ object WacrmApi {
         /** Stable per-install id for server-driven sign-out; header only, never logged. */
         deviceId: String? = null,
         onBytesWritten: ((Long) -> Unit)? = null,
+        fixedFileSize: Long? = null,
         openConnection: (String) -> HttpURLConnection = { url ->
             @Suppress("UsePropertyAccessSyntax")
             (URI(url).toURL().openConnection() as HttpURLConnection)
@@ -247,8 +279,16 @@ object WacrmApi {
         if (deviceId != null) connection.setRequestProperty(WacrmDeviceAuth.DEVICE_ID_HEADER, deviceId)
         connection.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
         connection.setRequestProperty("Accept", "application/json")
-        // Unknown total up front (streamed body): chunked mode avoids buffering the entity.
-        connection.setChunkedStreamingMode(COPY_BUFFER_BYTES)
+        if (fixedFileSize != null && fixedFileSize > 0) {
+            // Exact entity length is known up front (deterministic headers + verified file
+            // size): declare it instead of chunking, so no intermediary re-frames the body.
+            val header = multipartHeaderBytes(boundary, fields, fileName, fileMime)
+            val trailer = multipartTrailerBytes(boundary)
+            connection.setFixedLengthStreamingMode(header.size + fixedFileSize + trailer.size)
+        } else {
+            // Unknown total up front (streamed body): chunked mode avoids buffering the entity.
+            connection.setChunkedStreamingMode(COPY_BUFFER_BYTES)
+        }
         connection.connect()
         connection.outputStream.use { out ->
             val written = writeMultipartBody(out, boundary, fields, fileName, fileMime, audio)
@@ -282,17 +322,9 @@ object WacrmApi {
         fileMime: String,
         audio: InputStream,
     ): Long {
-        val writer = output.bufferedWriter(Charsets.UTF_8)
-        for ((key, value) in fields) {
-            writer.write("--$boundary$CRLF")
-            writer.write("Content-Disposition: form-data; name=\"$key\"$CRLF$CRLF")
-            writer.write(value)
-            writer.write(CRLF)
-        }
-        writer.write("--$boundary$CRLF")
-        writer.write("Content-Disposition: form-data; name=\"audio\"; filename=\"${sanitizeMultipartFilename(fileName)}\"$CRLF")
-        writer.write("Content-Type: $fileMime$CRLF$CRLF")
-        writer.flush()
+        val header = multipartHeaderBytes(boundary, fields, fileName, fileMime)
+        val trailer = multipartTrailerBytes(boundary)
+        output.write(header)
         var written = 0L
         val buffer = ByteArray(COPY_BUFFER_BYTES)
         while (true) {
@@ -301,9 +333,8 @@ object WacrmApi {
             output.write(buffer, 0, read)
             written += read
         }
+        output.write(trailer)
         output.flush()
-        writer.write("$CRLF--$boundary--$CRLF")
-        writer.flush()
         return written
     }
 }

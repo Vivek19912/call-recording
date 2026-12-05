@@ -7,6 +7,10 @@ All notable changes to CallVault are documented here. The format is based on
 
 ### Fixed
 
+- **Recording uploads declare an exact Content-Length.** When the file size is already
+  verified, the worker sends the multipart body with a declared length built from
+  deterministic header bytes instead of chunked framing, so no intermediary re-frames
+  the body in transit.
 - **Failed recording uploads can be retried from Settings.** An upload the worker gave up on
   (including a request the server could not parse as multipart, which previously vanished
   silently) no longer strands the recording: Login → “Retry failed uploads” re-enqueues every
