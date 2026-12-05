@@ -140,7 +140,8 @@ class WacrmUploadWorker(ctx: Context, params: WorkerParameters) : CoroutineWorke
 
         val fields = uploadFields(name, recordedAtMillis, durationSeconds, phoneNumber, direction, callType)
 
-        fun postOnce(token: String): WacrmApi.UploadResult? {
+        /** Posts once; returns the response plus the audio bytes actually streamed (or -1). */
+        fun postOnce(token: String): Pair<WacrmApi.UploadResult?, Long> {
             // Null stream = unreadable source (terminal, handled by the caller distinguishing it
             // via a second open attempt is wasteful — instead open here and thread the outcome).
             val audio = try {
@@ -149,8 +150,8 @@ class WacrmUploadWorker(ctx: Context, params: WorkerParameters) : CoroutineWorke
                 // Network down mid-stream, TLS failure, host unresolvable — transient-shaped.
                 // (Server 5xx arrives as a status below, not an exception.)
                 AppLogger.w(TAG, "WACRM upload of '$name' errored (${e.message}); retrying while the budget lasts")
-                return@postOnce null
-            } ?: return null
+                return@postOnce null to -1L
+            } ?: return null to -1L
             var bytesWritten = -1L
             val result = try {
                 audio.use {
@@ -181,9 +182,9 @@ class WacrmUploadWorker(ctx: Context, params: WorkerParameters) : CoroutineWorke
                     "WACRM upload of '${shortName(name)}' streamed 0 of $sizeBytes bytes " +
                         "as $uploadMime; retrying while the budget lasts"
                 )
-                return@postOnce null
+                return@postOnce null to bytesWritten
             }
-            return@postOnce result
+            return@postOnce result to bytesWritten
         }
 
         val audioReadable = try {
@@ -195,7 +196,8 @@ class WacrmUploadWorker(ctx: Context, params: WorkerParameters) : CoroutineWorke
         if (!audioReadable) {
             return terminal(name, "the recording could not be opened for upload")
         }
-        var status = postOnce(accessToken) ?: return retryOrGiveUp(name)
+        var (status, bytesWritten) = postOnce(accessToken)
+        if (status == null) return retryOrGiveUp(name)
         if (isMalformedMultipart400(status.statusCode, status.bodyExcerpt)) {
             // The request the phone built could not be parsed server-side (observed in production
             // as HTTP 400 `Request body must be multipart/form-data` with no row created). That is
@@ -207,7 +209,8 @@ class WacrmUploadWorker(ctx: Context, params: WorkerParameters) : CoroutineWorke
                 TAG,
                 "WACRM upload of '${shortName(name)}' rejected as unparseable multipart " +
                     "(HTTP ${status.statusCode} ${status.bodyExcerpt.take(160)}; " +
-                    "$sizeBytes bytes as $uploadMime); retrying while the budget lasts"
+                    "sent $bytesWritten of $sizeBytes bytes as $uploadMime, fixed-length); " +
+                    "retrying while the budget lasts"
             )
             return retryOrGiveUp(name)
         }
@@ -216,15 +219,16 @@ class WacrmUploadWorker(ctx: Context, params: WorkerParameters) : CoroutineWorke
             // 401 (or a failed refresh) is terminal — looping cannot mint a login.
             AppLogger.i(TAG, "WACRM upload of '$name' got 401; refreshing the session once")
             val renewed = refreshSession(baseUrl)
-            status = if (renewed != null) {
-                postOnce(renewed.accessToken) ?: return retryOrGiveUp(name)
-            } else {
+            if (renewed == null) {
                 if (WacrmSession.read(applicationContext) is WacrmSession.SessionRead.Unavailable) {
                     return Result.retry()
                 }
                 notifyReconnect(name)
                 return terminal(name, "the WhatsApp Max session expired")
             }
+            val (repost, _) = postOnce(renewed.accessToken)
+            if (repost == null) return retryOrGiveUp(name)
+            status = repost
         }
 
         return when (classifyPostStatus(status.statusCode)) {
